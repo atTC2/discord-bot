@@ -46,6 +46,10 @@ Voting (via DM to the bot):
     button for anyone who doesn't want to vote that round.
 
 Scoring: 1st line = 3 points, 2nd line = 2 points, 3rd line = 1 point.
+If someone lists the same thing in more than one slot (the same text, or
+different aliases of one entry), it's only scored once, at the LOWEST rank
+they gave it -- "ThingA, ThingB, ThingA" gives ThingB 2 points and ThingA 1.
+The slot it left behind stays empty; the other picks don't move up.
 
 Runners-up history (kept PER PLAYER):
     Each player has their own streak counter per nominee, stored in a
@@ -110,7 +114,7 @@ re-read at the start of every command so edits need no restart):
     so an alias added mid-vote still merges; runner-up history saved under
     an old alias is folded into the entry's current key on load (larger
     streak wins). A voter who lists the same entry twice (say via two
-    aliases) only counts once, at their higher position. Votes matching no
+    aliases) only counts once, at their lowest rank (see Scoring). Votes matching no
     entry show as typed, with no link, and are still tallied normally.
     Wherever a nominee is shown (results, the tie announcement, the vote
     confirmation DM, the runner-up history list) a matched entry shows its
@@ -591,16 +595,33 @@ class VotingCog(commands.Cog, name="Voting"):
             return f"[{entry.title}]({entry.url})"
         return entry.title
 
+    def _resolved_slots(self, votes: List[str]) -> List[str]:
+        """Maps each typed line to its canonical key (so aliases and the
+        title itself all become one nominee), keeping every slot in order
+        and keeping repeats -- at most the first three non-empty lines."""
+        slots = [self.config.resolve(v) for v in votes]
+        return [c for c in slots if c][:3]
+
+    def _slot_scores(self, votes: List[str]) -> Dict[str, int]:
+        """Points for one voter's ballot. Slots keep their own weight
+        (1st = 3, 2nd = 2, 3rd = 1). If the same nominee appears in more
+        than one slot (including via different aliases), it's only scored
+        once, at the LOWEST rank it was given: ThingA, ThingB, ThingA gives
+        ThingB 2 points and ThingA 1 point. The slot it left behind stays
+        empty rather than promoting the other picks."""
+        last_slot: Dict[str, int] = {}
+        for i, nominee in enumerate(self._resolved_slots(votes)):
+            last_slot[nominee] = i
+        return {nominee: _WEIGHTS[i] for nominee, i in last_slot.items()}
+
     def _canonical_votes(self, votes: List[str]) -> List[str]:
-        """Maps each typed vote to its canonical key (so aliases and the
-        title itself all become one nominee) and drops repeats, keeping the
-        first occurrence -- someone who lists both "zomboid" and "project
-        zomboid" only counts once, at their higher position."""
+        """The distinct canonical nominees on a ballot, in order of first
+        appearance (used where only 'did they vote for it' matters, such as
+        runner-up history)."""
         result: List[str] = []
-        for vote in votes:
-            canonical = self.config.resolve(vote)
-            if canonical and canonical not in result:
-                result.append(canonical)
+        for nominee in self._resolved_slots(votes):
+            if nominee not in result:
+                result.append(nominee)
         return result
 
     def _load_history(self, guild_id: int) -> Dict[str, dict]:
@@ -782,7 +803,8 @@ class VotingCog(commands.Cog, name="Voting"):
                 f"🤝 Tie-breaker vote for **#{session.voice_channel.name}**!\n\n"
                 f"Rank these in order of preference (top pick first), typing each name as shown:\n{options_list}\n\n"
                 "One per line. Leading numbers/letters followed by a full stop or "
-                "bracket (like \"1)\" or \"a.\") are ignored.\n\n"
+                "bracket (like \"1)\" or \"a.\") are ignored. Listing the same option "
+                "twice only counts it once, at its lowest rank.\n\n"
                 "Don't want to vote? Tap the Abstain button below."
             )
         return (
@@ -790,7 +812,8 @@ class VotingCog(commands.Cog, name="Voting"):
             "Reply with up to 3 lines, your top pick first, e.g.:\n"
             "1. Option A\n2. Option B\n3. Option C\n\n"
             "Leading numbers/letters followed by a full stop or bracket "
-            "(like \"1)\" or \"a.\") are ignored, so plain lines work too.\n\n"
+            "(like \"1)\" or \"a.\") are ignored, so plain lines work too. Listing "
+            "the same option twice only counts it once, at its lowest rank.\n\n"
             "Don't want to vote this round? Tap the Abstain button below."
         )
 
@@ -812,8 +835,8 @@ class VotingCog(commands.Cog, name="Voting"):
                 continue
             # Re-resolved here (not just when the vote was cast) so an alias
             # added to the config mid-vote still merges correctly.
-            for i, nominee in enumerate(self._canonical_votes(p.votes)[:3]):
-                points[nominee] = points.get(nominee, 0) + _WEIGHTS[i]
+            for nominee, nominee_points in self._slot_scores(p.votes).items():
+                points[nominee] = points.get(nominee, 0) + nominee_points
 
         if session.include_history and points:
             # Bonus = the summed streaks, for that nominee, of every player
@@ -1256,15 +1279,11 @@ class VotingCog(commands.Cog, name="Voting"):
         content = message.content.strip()
 
         raw_lines = [line.strip() for line in content.splitlines() if line.strip()]
-        parsed = self._canonical_votes([_strip_enumeration(line) for line in raw_lines[:3]])
+        parsed = self._resolved_slots([_strip_enumeration(line) for line in raw_lines[:3]])
 
         if session.runoff_options:
             valid = set(session.runoff_options)
-            filtered = []
-            for item in parsed:
-                if item in valid and item not in filtered:
-                    filtered.append(item)
-            parsed = filtered
+            parsed = [item for item in parsed if item in valid]
             if not parsed:
                 await message.channel.send(
                     "Please pick from the tied options: " + ", ".join(session.runoff_options)
@@ -1278,8 +1297,16 @@ class VotingCog(commands.Cog, name="Voting"):
 
         participant.votes = parsed
         participant.status = "voted"
-        shown = ', '.join(self._display_nominee(p) for p in parsed)
-        await message.channel.send(f"Vote recorded: {shown}. Thanks!")
+        scores = self._slot_scores(parsed)
+        ranked = sorted(scores.items(), key=lambda kv: -kv[1])
+        shown = ", ".join(self._display_nominee(nominee) for nominee, _ in ranked)
+        note = ""
+        if len(scores) < len(parsed):
+            note = (
+                " Heads up: you listed something more than once, so it only counts once, "
+                "at its lowest rank."
+            )
+        await message.channel.send(f"Vote recorded: {shown}.{note} Thanks!")
         await self._update_tracking_message(session)
 
 
