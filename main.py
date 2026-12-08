@@ -43,6 +43,7 @@ EXTENSIONS = [
     "music_cog",
     "voting_cog",
     "game_suggestions_cog",
+    "welfare_cog",
 ]
 
 
