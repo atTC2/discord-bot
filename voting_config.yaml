@@ -3,10 +3,10 @@
 # !end_vote - no bot restart needed.
 
 features:
-  # Dramatic start/finish/cancel voice lines (see sounds/README.txt). Leave
-  # this off until you've actually dropped clips in there - flipping it on
-  # with no clips present just means nothing plays, but there's no point
-  # turning it on early.
+  # Dramatic start/finish/cancel/tie-break voice lines (see
+  # sounds/README.txt). Leave this off until you've actually dropped clips
+  # in there - flipping it on with no clips present just means nothing
+  # plays, but there's no point turning it on early.
   sound_effects_enabled: true
 
   # Playback volume for those clips: 1.0 is the clip's original volume,
@@ -24,10 +24,9 @@ features:
   # tally and announce a winner - abstentions don't count toward this,
   # though they still show up as a response. 0 removes the check entirely
   # - !end_vote works even with zero votes cast (handled as "no winner").
-  # Note: if min_participants_to_start is 3 (or more) and this is left at
-  # its own default of 3, a vote can deadlock if anyone abstains, since
-  # that leaves only 2 people who can still vote - !cancel_vote is the way
-  # out of that one. Lowering this value avoids the deadlock.
+  # If abstentions ever make this unreachable (votes cast + people who
+  # haven't responded yet < this number), the vote is cancelled
+  # automatically as soon as that happens.
   min_votes_to_end: 3
 
 

@@ -26,7 +26,11 @@ Commands:
                     points and announces a winner. Errors if called too
                     early. Ties automatically trigger a tie-breaker round
                     restricted to the tied nominees.
-    !cancel_vote  - closes an in-progress vote without printing results.
+    !cancel_vote  - closes an in-progress vote without printing results. A
+                    vote is also cancelled automatically when abstentions
+                    make features.min_votes_to_end impossible to reach
+                    (votes cast + people yet to respond < the minimum); the
+                    channel and every participant are told why.
 
 The live-updating message also carries buttons: End Vote and Cancel Vote do
 the same things as the commands above, "Include Previous Runners-Up" is
@@ -207,10 +211,9 @@ features:
   # tally and announce a winner - abstentions don't count toward this,
   # though they still show up as a response. 0 removes the check entirely
   # - !end_vote works even with zero votes cast (handled as "no winner").
-  # Note: if min_participants_to_start is 3 (or more) and this is left at
-  # its own default of 3, a vote can deadlock if anyone abstains, since
-  # that leaves only 2 people who can still vote - !cancel_vote is the way
-  # out of that one. Lowering this value avoids the deadlock.
+  # If abstentions ever make this unreachable (votes cast + people who
+  # haven't responded yet < this number), the vote is cancelled
+  # automatically as soon as that happens.
   min_votes_to_end: 3
 
 # Lookup table: one entry per thing people might vote for.
@@ -679,6 +682,21 @@ class VotingCog(commands.Cog, name="Voting"):
         can_end = votes_cast >= self.config.min_votes_to_end
         return votes_cast, responded, total, can_end
 
+    def _unreachable_reason(self, session: VoteSession) -> Optional[str]:
+        """If abstentions have made it impossible to ever reach
+        min_votes_to_end (votes cast + people who haven't responded yet is
+        below it), returns a human-readable reason; otherwise None."""
+        votes_cast, responded, total, _ = self._end_vote_status(session)
+        pending = total - responded
+        needed = self.config.min_votes_to_end
+        if votes_cast + pending >= needed:
+            return None
+        abstained = responded - votes_cast
+        return (
+            f"it can no longer reach the {needed} votes needed to finish "
+            f"({votes_cast} cast, {pending} yet to respond, {abstained} abstained)."
+        )
+
     def _build_embed(self, session: VoteSession, finished: bool = False, cancelled: bool = False) -> discord.Embed:
         if cancelled:
             return discord.Embed(
@@ -993,18 +1011,24 @@ class VotingCog(commands.Cog, name="Voting"):
         await self._finish_session(guild, session)
         return None
 
-    async def _perform_cancel_vote(self, guild: discord.Guild, send_notice: SendFn) -> Optional[str]:
+    async def _perform_cancel_vote(
+        self, guild: discord.Guild, send_notice: SendFn, reason: Optional[str] = None
+    ) -> Optional[str]:
+        """Cancels the active vote. `reason` is set for automatic
+        cancellations so everyone is told why."""
         session = self.active_votes.get(guild.id)
         if session is None:
             return "There's no active vote in this server."
 
         self.config.reload()
 
-        await send_notice(f"🛑 Voting for **{session.voice_channel.name}** has been cancelled.")
+        how = "was cancelled automatically" if reason else "has been cancelled"
+        suffix = f": {reason}" if reason else "."
+        await send_notice(f"🛑 Voting for **{session.voice_channel.name}** {how}{suffix}")
 
         for p in session.participants.values():
             try:
-                await p.member.send(f"🛑 The vote for **{session.voice_channel.name}** has been cancelled.")
+                await p.member.send(f"🛑 The vote for **{session.voice_channel.name}** {how}{suffix}")
             except discord.Forbidden:
                 pass
 
@@ -1165,6 +1189,18 @@ class VotingCog(commands.Cog, name="Voting"):
         participant.status = "abstained"
         participant.votes = []
         await interaction.response.send_message("You've abstained from this vote.", ephemeral=True)
+
+        # An abstention can make the minimum unreachable for good; if so,
+        # cancel now rather than leaving a vote that can never be ended.
+        self.config.reload()
+        reason = self._unreachable_reason(session)
+        if reason:
+            async def send_notice(payload: Union[str, discord.Embed]):
+                await self._channel_payload(session.text_channel, payload)
+
+            await self._perform_cancel_vote(session.voice_channel.guild, send_notice, reason=reason)
+            return
+
         await self._update_tracking_message(session)
 
     # ---------- commands ----------
