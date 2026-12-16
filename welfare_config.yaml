@@ -2,5 +2,5 @@
 # (a new interval applies after the check already scheduled).
 enabled: true      # set to true once you have clips in sounds/welfare/
 min_minutes: 30
-max_minutes: 50
-volume: 0.5         # 0.0 - 2.0
+max_minutes: 40
+volume: 0.8         # 0.0 - 2.0
